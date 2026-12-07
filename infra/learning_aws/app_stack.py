@@ -13,8 +13,12 @@ Stage 03: verify the database's certificate, a read-only container, invalid
 Stage 04: a CloudWatch dashboard, alarms that notify an SNS topic (and your
           email with `-c alarm_email=you@example.com`), a metric counted from
           the app's JSON logs, and saved Logs Insights queries.
+Stage 05: deployments that never drop below full capacity, faster health
+          checks, tasks rebalanced across Availability Zones, and an opt-in
+          standby database in a second zone (`-c multi_az=true`), and an
+          opt-in /crash endpoint for experiments (`-c chaos=true`).
 
-Each stage edits this file; `git diff stage-03 stage-04 -- infra/` shows
+Each stage edits this file; `git diff stage-04 stage-05 -- infra/` shows
 exactly what a stage added.
 """
 
@@ -51,6 +55,8 @@ class AppStack(Stack):
         # `cdk deploy -c exec=true`; leave it out of the next deploy to turn it off.
         exec_enabled = self._flag("exec")
         private_tasks = self._flag("private_tasks")
+        multi_az = self._flag("multi_az")  # stage 05
+        chaos = self._flag("chaos")  # stage 05: the app's /crash endpoint
         domain_name = self.node.try_get_context("domain_name")
         domain_zone = self._hosted_zone() if domain_name else None
 
@@ -129,8 +135,12 @@ class AppStack(Stack):
             # Encryption at rest with an AWS-managed key: no extra cost, and it
             # cannot be switched on later without copying the data.
             storage_encrypted=True,
-            # One instance in one AZ for now; stage 05 is about Multi-AZ.
-            multi_az=False,
+            # Multi-AZ (stage 05, opt-in because it doubles the database's
+            # cost): RDS keeps a synchronous standby copy in the other AZ.
+            # If the primary or its zone fails, RDS points the endpoint's DNS
+            # name at the standby, usually within a minute or two. The app
+            # needs no change, because it connects by name, not by IP.
+            multi_az=multi_az,
             backup_retention=Duration.days(1),
             # Learning-stack choices: `cdk destroy` really deletes the database
             # and its automated backups. The default (SNAPSHOT) would keep a
@@ -186,6 +196,15 @@ class AppStack(Stack):
             assign_public_ip=not private_tasks,
             # If new tasks keep failing, roll back instead of retrying for hours.
             circuit_breaker=ecs.DeploymentCircuitBreaker(rollback=True),
+            # Rolling deployments (stage 05): start new tasks first (up to
+            # 200% of desired_count), and stop an old task only once a new
+            # one is healthy, so the service never runs below full capacity.
+            # With a lower minimum (say 50%), ECS may stop half the tasks first;
+            # defaults have differed between tools, so this spells it out.
+            min_healthy_percent=100,
+            max_healthy_percent=200,
+            # Time a new task gets to start before failed health checks count.
+            health_check_grace_period=Duration.seconds(30),
             # ECS Exec opens a shell in a running task. Anyone allowed to call
             # ecs:ExecuteCommand can then read the task's environment, including
             # the database password, so it is off unless asked for (stage 03).
@@ -204,6 +223,8 @@ class AppStack(Stack):
                     # `require` alone would encrypt a connection to an impostor.
                     "PGSSLMODE": "verify-full",
                     "PGSSLROOTCERT": RDS_CA_BUNDLE,
+                    # Stage 05: POST /crash kills a task, for experiments only.
+                    "CHAOS_ENDPOINTS": "true" if chaos else "false",
                 },
                 # ECS reads these fields of the secret when a task starts and
                 # passes them in as environment variables. The task definition
@@ -246,9 +267,31 @@ class AppStack(Stack):
         )
 
         # The load balancer only sends traffic to tasks whose /health answers 200.
-        service.target_group.configure_health_check(path="/health")
+        # Stage 05 tightens the defaults (every 30 s, 5 failures to be marked
+        # unhealthy, so up to 2.5 minutes of traffic to a dead task) to every
+        # 10 s and 2 failures: a broken task stops getting traffic in about 20 s.
+        service.target_group.configure_health_check(
+            path="/health",
+            interval=Duration.seconds(10),
+            timeout=Duration.seconds(5),
+            healthy_threshold_count=2,
+            unhealthy_threshold_count=2,
+        )
+        # When a task is stopped (deploy, scale-in, replacement), the load
+        # balancer first stops sending it *new* requests and lets requests in
+        # flight finish for up to this long ("draining"). Only then does ECS
+        # send the container SIGTERM; uvicorn finishes what it is doing and
+        # exits (see --timeout-graceful-shutdown in the Dockerfile).
         # Shorter than the 300 s default, so deploys and experiments are quicker.
         service.target_group.set_attribute("deregistration_delay.timeout_seconds", "30")
+
+        # Keep tasks spread over both AZs: after a zone has an outage, ECS
+        # moves tasks back once it recovers, instead of leaving them all in the
+        # zone that survived. The pattern does not expose the setting, so
+        # another escape hatch (stage 03) sets it on the CloudFormation resource.
+        service.service.node.default_child.add_property_override(
+            "AvailabilityZoneRebalancing", "ENABLED"
+        )
 
         self._observability(service, database, log_group)
 

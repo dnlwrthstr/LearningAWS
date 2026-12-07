@@ -19,6 +19,7 @@ import logging
 import os
 import socket
 import sys
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -220,3 +221,17 @@ def work(ms: int = Query(200, ge=1, le=2000)):
 def error():
     """Fails on purpose: the source of 500s for the alarms in stage 04."""
     raise RuntimeError("deliberate failure for the observability experiments")
+
+
+# Stage 05: an endpoint that kills this copy of the app, as a crash would.
+# Anyone who can reach it can take tasks down, so it only exists when the
+# CHAOS_ENDPOINTS variable is set (the stack sets it with `-c chaos=true`).
+if os.environ.get("CHAOS_ENDPOINTS") == "true":
+
+    @app.post("/crash")
+    def crash():
+        """Exit the process abruptly shortly after answering: no draining, no
+        graceful shutdown, requests in flight on this task are cut off."""
+        log.warning("crashing on request", extra={"fields": {"exit_in_seconds": 0.2}})
+        threading.Timer(0.2, os._exit, args=[1]).start()
+        return {"crashing": HOSTNAME}

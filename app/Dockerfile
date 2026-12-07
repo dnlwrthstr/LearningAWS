@@ -25,4 +25,7 @@ USER appuser
 
 EXPOSE 8000
 # --no-access-log: the app writes its own JSON line per request (stage 04).
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+# --timeout-graceful-shutdown: on SIGTERM, uvicorn stops accepting connections
+#   and waits up to 20 s for requests in flight, then exits. ECS kills the
+#   container 30 s after SIGTERM, so the app always gets to exit cleanly (stage 05).
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--timeout-graceful-shutdown", "20"]

@@ -1,0 +1,184 @@
+# Stage 07: the only way changes reach AWS.
+#
+#   pull request  ->  test  ->  diff     (what would change in AWS, read-only role)
+#   push to main  ->  test  ->  deploy   (production environment, deploy role)
+#
+# AWS credentials come from GitHub's OIDC provider (see infra/learning_aws/delivery_stack.py);
+# no AWS keys are stored in GitHub. Repository variables used
+# (Settings -> Secrets and variables -> Actions -> Variables):
+#   AWS_REGION          e.g. eu-central-1
+#   AWS_DIFF_ROLE_ARN   output DiffRoleArn of the LearningAwsDelivery stack
+#   AWS_DEPLOY_ROLE_ARN output DeployRoleArn of the LearningAwsDelivery stack
+#   CDK_CONTEXT         the -c switches every deploy needs, e.g. "-c alarm_email=you@example.com"
+
+name: pipeline
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# The default for every job: read the code, nothing else. Jobs that need more
+# ask for it themselves.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test app and infrastructure
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            app/requirements*.txt
+            infra/requirements*.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies and the CDK CLI
+        run: |
+          pip install -r app/requirements.txt -r app/requirements-dev.txt
+          pip install -r infra/requirements.txt -r infra/requirements-dev.txt
+          npm install -g aws-cdk
+
+      - name: Test the app
+        run: pytest app/tests
+
+      - name: Test the infrastructure
+        working-directory: infra
+        run: pytest tests
+
+      - name: Synthesize the CloudFormation templates
+        working-directory: infra
+        run: cdk synth --quiet
+
+  diff:
+    name: Show what would change in AWS
+    needs: test
+    # Only for pull requests from this repository: workflows triggered from
+    # forks get no OIDC token. Skipped until the role variable is set.
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && vars.AWS_DIFF_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # allows the job to request an OIDC token from GitHub
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: infra/requirements*.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies and the CDK CLI
+        run: |
+          pip install -r infra/requirements.txt
+          npm install -g aws-cdk
+
+      - name: Get read-only AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DIFF_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: cdk diff
+        working-directory: infra
+        # Values from GitHub go through environment variables, never straight
+        # into the script, so their content cannot become shell code.
+        env:
+          CDK_CONTEXT: ${{ vars.CDK_CONTEXT }}
+        run: |
+          set -o pipefail
+          # --no-change-set: compare templates only; creating a CloudFormation
+          # change set would need the deploy role, which pull requests must not get.
+          cdk diff LearningAws --no-change-set $CDK_CONTEXT 2>&1 | tee diff.txt
+          {
+            echo "## cdk diff"
+            echo '```'
+            cat diff.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy to production
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # The deploy role trusts only jobs in this environment. Its settings (which
+    # branches may deploy, required reviewers) are checked before the job starts.
+    environment: production
+    # One deploy at a time; a newer push waits instead of cancelling one in flight.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: infra/requirements*.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies and the CDK CLI
+        run: |
+          pip install -r infra/requirements.txt
+          npm install -g aws-cdk
+
+      # The image is ARM64 (stage 01) and this runner is x86: QEMU lets Docker
+      # build for the other architecture (slower). An ARM runner, where your
+      # plan offers one, builds natively: runs-on: ubuntu-24.04-arm.
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Get AWS credentials for deploying
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: cdk deploy
+        working-directory: infra
+        env:
+          CDK_CONTEXT: ${{ vars.CDK_CONTEXT }}
+        # Only the app stack: the pipeline never deploys its own permissions.
+        # --require-approval never: nobody is there to answer the prompt; the
+        # pull request's diff was the review.
+        run: cdk deploy LearningAws --require-approval never --outputs-file outputs.json $CDK_CONTEXT
+
+      - name: Smoke test
+        working-directory: infra
+        run: |
+          url=$(jq -r '.LearningAws | to_entries[] | select(.key | startswith("ApiServiceURL")) | .value' outputs.json)
+          echo "Testing $url"
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsS "$url/health"; then break; fi
+            sleep 10
+          done
+          curl -fsS "$url/health" > /dev/null
+          curl -fsS "$url/notes" > /dev/null
+          echo "Deployed and answering: $url" >> "$GITHUB_STEP_SUMMARY"

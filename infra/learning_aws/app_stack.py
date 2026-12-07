@@ -20,8 +20,10 @@ Stage 05: deployments that never drop below full capacity, faster health
 Stage 06: autoscaling between 2 and 6 tasks on CPU and on requests per task,
           and a database connection pool per task (`-c pool_size=N`, 0 for
           a fresh connection per request).
+Stage 07: deployments roll back automatically when the app's error alarms
+          fire. (The pipeline's AWS side is in delivery_stack.py.)
 
-Each stage edits this file; `git diff stage-05 stage-06 -- infra/` shows
+Each stage edits this file; `git diff stage-06 stage-07 -- infra/` shows
 exactly what a stage added.
 """
 
@@ -452,6 +454,17 @@ class AppStack(Stack):
         for alarm in alarms:
             alarm.add_alarm_action(cloudwatch_actions.SnsAction(topic))
             alarm.add_ok_action(cloudwatch_actions.SnsAction(topic))
+
+        # Stage 07: ECS watches these alarms during every deployment. If one
+        # goes into ALARM before the deployment has settled, ECS rolls back to
+        # the previous task definition, even though the new tasks passed their
+        # health checks. Health checks catch "does not start"; these catch
+        # "starts, but fails real requests".
+        app_errors_alarm, error_lines_alarm = alarms[0], alarms[4]
+        service.service.enable_deployment_alarms(
+            [app_errors_alarm.alarm_name, error_lines_alarm.alarm_name],
+            behavior=ecs.AlarmBehavior.ROLLBACK_ON_ALARM,
+        )
 
         # --- Dashboard ---------------------------------------------------------
         # One page, laid out along the request path: traffic and errors at the

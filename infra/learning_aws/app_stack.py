@@ -10,14 +10,19 @@ Stage 03: verify the database's certificate, a read-only container, invalid
                                   HTTPS on your own domain
             exec=true             ECS Exec (a shell in a running task)
             private_tasks=true    tasks in private subnets behind a NAT gateway
+Stage 04: a CloudWatch dashboard, alarms that notify an SNS topic (and your
+          email with `-c alarm_email=you@example.com`), a metric counted from
+          the app's JSON logs, and saved Logs Insights queries.
 
-Each stage edits this file; `git diff stage-02 stage-03 -- infra/` shows
+Each stage edits this file; `git diff stage-03 stage-04 -- infra/` shows
 exactly what a stage added.
 """
 
 from pathlib import Path
 
-from aws_cdk import Duration, RemovalPolicy, Stack
+from aws_cdk import Aws, CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import aws_cloudwatch as cloudwatch
+from aws_cdk import aws_cloudwatch_actions as cloudwatch_actions
 from aws_cdk import aws_ec2 as ec2
 from aws_cdk import aws_ecr_assets as ecr_assets
 from aws_cdk import aws_ecs as ecs
@@ -26,6 +31,8 @@ from aws_cdk import aws_elasticloadbalancingv2 as elbv2
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_rds as rds
 from aws_cdk import aws_route53 as route53
+from aws_cdk import aws_sns as sns
+from aws_cdk import aws_sns_subscriptions as sns_subscriptions
 from constructs import Construct
 
 APP_DIR = Path(__file__).resolve().parents[2] / "app"
@@ -242,6 +249,214 @@ class AppStack(Stack):
         service.target_group.configure_health_check(path="/health")
         # Shorter than the 300 s default, so deploys and experiments are quicker.
         service.target_group.set_attribute("deregistration_delay.timeout_seconds", "30")
+
+        self._observability(service, database, log_group)
+
+    def _observability(self, service, database, log_group):
+        """Stage 04: see what the running system does, and hear when it breaks.
+
+        Three sources of signal:
+        - metrics AWS publishes anyway: the load balancer (requests, status
+          codes, latency, healthy targets), ECS (CPU, memory), RDS;
+        - a metric we derive from the app's JSON logs (a metric filter);
+        - the logs themselves, queried with Logs Insights.
+        """
+        load_balancer = service.load_balancer
+        target_group = service.target_group
+        one_minute = Duration.minutes(1)
+
+        # --- Metrics -----------------------------------------------------------
+        requests = load_balancer.metrics.request_count(period=one_minute)
+        target_5xx = load_balancer.metrics.http_code_target(
+            elbv2.HttpCodeTarget.TARGET_5XX_COUNT, period=one_minute
+        )
+        # 5xx produced by the load balancer itself, e.g. 502/503 when no
+        # healthy target can take the request: the app never saw these.
+        elb_5xx = load_balancer.metrics.http_code_elb(
+            elbv2.HttpCodeElb.ELB_5XX_COUNT, period=one_minute
+        )
+
+        def latency(statistic):
+            return target_group.metrics.target_response_time(
+                statistic=statistic, period=one_minute, label=statistic
+            )
+
+        healthy = target_group.metrics.healthy_host_count(statistic="Minimum", period=one_minute)
+        unhealthy = target_group.metrics.unhealthy_host_count(
+            statistic="Maximum", period=one_minute
+        )
+
+        # A metric counted from the logs: every log line whose level is ERROR.
+        # This sees failures the load balancer cannot, such as a task that
+        # crashes at startup before it ever serves a request.
+        error_lines = logs.MetricFilter(
+            self,
+            "ErrorLogLines",
+            log_group=log_group,
+            metric_namespace="LearningAWS",
+            metric_name="ErrorLogLines",
+            filter_pattern=logs.FilterPattern.string_value("$.level", "=", "ERROR"),
+            metric_value="1",
+        ).metric(statistic="Sum", period=one_minute)
+
+        # --- Alarms ------------------------------------------------------------
+        # Every alarm should mean "a person should look at this now". Each one
+        # notifies an SNS topic, both when it fires and when it recovers.
+        topic = sns.Topic(self, "Alarms", display_name="LearningAWS alarms")
+        alarm_email = self.node.try_get_context("alarm_email")
+        if alarm_email:
+            # AWS emails a confirmation link first; nothing arrives until you click it.
+            topic.add_subscription(sns_subscriptions.EmailSubscription(alarm_email))
+
+        # Missing data means no requests in that minute, which is not a failure.
+        quiet_is_fine = cloudwatch.TreatMissingData.NOT_BREACHING
+        alarms = [
+            target_5xx.create_alarm(
+                self,
+                "AppServerErrorsAlarm",
+                alarm_description="The app answered with 5xx at least 5 times a minute, 2 minutes in a row.",
+                threshold=5,
+                comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                evaluation_periods=2,
+                treat_missing_data=quiet_is_fine,
+            ),
+            elb_5xx.create_alarm(
+                self,
+                "LoadBalancerErrorsAlarm",
+                alarm_description="The load balancer itself answered 5xx (often: no healthy target).",
+                threshold=5,
+                comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                evaluation_periods=2,
+                treat_missing_data=quiet_is_fine,
+            ),
+            latency("p99").create_alarm(
+                self,
+                "SlowResponsesAlarm",
+                alarm_description="The slowest 1% of responses took over 2 seconds, 3 minutes in a row.",
+                threshold=2,  # seconds
+                comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+                evaluation_periods=3,
+                treat_missing_data=quiet_is_fine,
+            ),
+            unhealthy.create_alarm(
+                self,
+                "UnhealthyTasksAlarm",
+                alarm_description="At least one task failed its health checks for 2 minutes.",
+                threshold=1,
+                comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                evaluation_periods=2,
+                treat_missing_data=quiet_is_fine,
+            ),
+            error_lines.create_alarm(
+                self,
+                "ErrorLogLinesAlarm",
+                alarm_description="The app logged at least 10 ERROR lines a minute, 2 minutes in a row.",
+                threshold=10,
+                comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                evaluation_periods=2,
+                treat_missing_data=quiet_is_fine,
+            ),
+            database.metric_free_storage_space(period=Duration.minutes(5)).create_alarm(
+                self,
+                "DatabaseStorageAlarm",
+                alarm_description="Less than 2 GiB of database storage left.",
+                threshold=2 * 1024**3,  # bytes
+                comparison_operator=cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+                evaluation_periods=1,
+            ),
+        ]
+        for alarm in alarms:
+            alarm.add_alarm_action(cloudwatch_actions.SnsAction(topic))
+            alarm.add_ok_action(cloudwatch_actions.SnsAction(topic))
+
+        # --- Dashboard ---------------------------------------------------------
+        # One page, laid out along the request path: traffic and errors at the
+        # front door, then latency, then the tasks, then the database.
+        dashboard = cloudwatch.Dashboard(
+            self,
+            "Dashboard",
+            dashboard_name=f"{Stack.of(self).stack_name}-overview",
+            default_interval=Duration.hours(3),
+        )
+        dashboard.add_widgets(
+            cloudwatch.AlarmStatusWidget(title="Alarms", alarms=alarms, width=24, height=3)
+        )
+        dashboard.add_widgets(
+            cloudwatch.GraphWidget(
+                title="Requests and errors per minute",
+                left=[requests],
+                right=[target_5xx, elb_5xx, error_lines],
+                width=12,
+            ),
+            cloudwatch.GraphWidget(
+                title="Response time (seconds)",
+                left=[latency("p50"), latency("p90"), latency("p99")],
+                width=12,
+            ),
+        )
+        dashboard.add_widgets(
+            cloudwatch.GraphWidget(
+                title="Tasks: healthy and unhealthy",
+                left=[healthy, unhealthy],
+                width=8,
+            ),
+            cloudwatch.GraphWidget(
+                title="Tasks: CPU and memory (% of reserved)",
+                left=[
+                    service.service.metric_cpu_utilization(period=one_minute),
+                    service.service.metric_memory_utilization(period=one_minute),
+                ],
+                width=8,
+            ),
+            cloudwatch.GraphWidget(
+                title="Database: CPU (%) and connections",
+                left=[database.metric_cpu_utilization(period=one_minute)],
+                right=[database.metric_database_connections(period=one_minute)],
+                width=8,
+            ),
+        )
+
+        # --- Saved Logs Insights queries -----------------------------------------
+        # They appear under "Saved queries" in the Logs Insights console.
+        queries = {
+            "recent-errors": logs.QueryString(
+                fields=["@timestamp", "path", "status", "trace_id", "exception"],
+                filter_statements=['level = "ERROR"'],
+                sort="@timestamp desc",
+                limit=50,
+            ),
+            "latency-by-path": logs.QueryString(
+                filter_statements=['message = "request"'],
+                stats_statements=[
+                    "count(*) as requests, avg(duration_ms) as avg_ms, "
+                    "pct(duration_ms, 99) as p99_ms by path"
+                ],
+                sort="requests desc",
+            ),
+            "requests-per-task": logs.QueryString(
+                filter_statements=['message = "request"'],
+                stats_statements=["count(*) as requests by served_by"],
+            ),
+        }
+        for name, query in queries.items():
+            logs.QueryDefinition(
+                self,
+                f"Query-{name}",
+                query_definition_name=f"LearningAWS/{name}",
+                query_string=query,
+                log_groups=[log_group],
+            )
+
+        CfnOutput(
+            self,
+            "DashboardUrl",
+            value=(
+                f"https://{Aws.REGION}.console.aws.amazon.com/cloudwatch/home"
+                f"?region={Aws.REGION}#dashboards:name={dashboard.dashboard_name}"
+            ),
+        )
+        CfnOutput(self, "LogGroupName", value=log_group.log_group_name)
+        CfnOutput(self, "AlarmTopicArn", value=topic.topic_arn)
 
     def _flag(self, name):
         """A boolean context value: `-c name=true` turns it on."""

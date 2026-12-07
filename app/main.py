@@ -9,17 +9,71 @@ Storage is chosen at startup:
 
 Every response carries `served_by` (the container's hostname), so you can see
 which copy of the app answered when several run behind a load balancer.
+
+Logs (stage 04) are one JSON object per line on stdout: ECS ships stdout to
+CloudWatch Logs, where each line becomes one event whose fields can be queried.
 """
 
+import json
+import logging
 import os
 import socket
+import sys
 import time
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 HOSTNAME = socket.gethostname()
+
+
+# --- Logging (stage 04) --------------------------------------------------------
+
+
+class JsonFormatter(logging.Formatter):
+    """One JSON object per log record. A traceback goes into the "exception"
+    field of the same object, so it stays one event instead of one per line."""
+
+    def format(self, record):
+        entry = {
+            "time": datetime.fromtimestamp(record.created, timezone.utc).isoformat(
+                timespec="milliseconds"
+            ),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+            "served_by": HOSTNAME,
+        }
+        entry.update(getattr(record, "fields", {}))
+        if record.exc_info:
+            entry["exception"] = self.formatException(record.exc_info)
+        return json.dumps(entry, default=str)
+
+
+def configure_logging():
+    """Send the app's and uvicorn's logs through the JSON formatter.
+
+    Uvicorn sets up its own logging before it imports this module, so
+    replacing its handlers here takes effect. Its per-request access log is
+    switched off in the Dockerfile (`--no-access-log`); the middleware below
+    writes a richer one.
+    """
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(JsonFormatter())
+    level = os.environ.get("LOG_LEVEL", "INFO").upper()
+    for name in ("notes", "uvicorn", "uvicorn.error"):
+        logger = logging.getLogger(name)
+        logger.handlers = [handler]
+        logger.setLevel(level)
+        logger.propagate = False
+
+
+configure_logging()
+log = logging.getLogger("notes")
 
 
 class NoteIn(BaseModel):
@@ -87,11 +141,40 @@ store = make_store()
 
 @asynccontextmanager
 async def lifespan(app):
+    log.info("starting", extra={"fields": {"storage": store.name}})
     store.setup()
     yield
 
 
 app = FastAPI(title="LearningAWS notes", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    """One log line per request, and a trace id to find it by.
+
+    The load balancer adds an X-Amzn-Trace-Id header to every request it
+    forwards; returning it as X-Trace-Id lets a client quote it in a bug report.
+    Deliberately not logged: query strings and client IPs, which can carry
+    secrets or personal data.
+    """
+    started = time.perf_counter()
+    trace_id = request.headers.get("x-amzn-trace-id") or f"local-{uuid.uuid4().hex[:16]}"
+    fields = {"method": request.method, "path": request.url.path, "trace_id": trace_id}
+    try:
+        response = await call_next(request)
+    except Exception:
+        log.exception("unhandled error", extra={"fields": fields})
+        response = JSONResponse({"detail": "internal error", "trace_id": trace_id}, status_code=500)
+    fields["status"] = response.status_code
+    fields["duration_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    # The load balancer polls /health on every task every few seconds; logging
+    # those would bury the requests that matter.
+    if request.url.path != "/health":
+        level = logging.ERROR if response.status_code >= 500 else logging.INFO
+        log.log(level, "request", extra={"fields": fields})
+    response.headers["x-trace-id"] = trace_id
+    return response
 
 
 @app.get("/")
@@ -131,3 +214,9 @@ def work(ms: int = Query(200, ge=1, le=2000)):
     while time.perf_counter() < deadline:
         iterations += 1
     return {"busy_ms": ms, "iterations": iterations, "served_by": HOSTNAME}
+
+
+@app.get("/error")
+def error():
+    """Fails on purpose: the source of 500s for the alarms in stage 04."""
+    raise RuntimeError("deliberate failure for the observability experiments")

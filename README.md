@@ -21,7 +21,7 @@ browser ──▶ DNS (Route 53) ──▶ load balancer (ALB) ──▶ app tas
 | [`01_deploy`](./stages/01_deploy/) | Deploy | ECR, ECS on Fargate, load balancer, VPC | `curl` the public URL; watch two tasks answer in turn |
 | [`02_persistence`](./stages/02_persistence/) | Persistence | RDS Postgres in isolated subnets, Secrets Manager, security group rules, ECS Exec | Replace every task and the notes survive; the database is unreachable from outside |
 | [`03_security`](./stages/03_security/) | Security | Database certificate verification, read-only container, ECS Exec off by default, a policy-by-policy IAM review; opt-in HTTPS on your domain and private task subnets | A database that cannot prove its identity is refused; the deploy rolls back |
-| `04_observability` | Observability | Structured logs, metrics, a CloudWatch alarm | Make the app fail and receive the alert |
+| [`04_observability`](./stages/04_observability/) | Observability | JSON logs with trace ids, a dashboard, six alarms emailing through SNS, a metric counted from logs, saved Logs Insights queries | Make the app fail and receive the alert; find one request by its trace id |
 | `05_availability` | Availability | Tasks spread over two Availability Zones | Kill a task under traffic and see no failed requests |
 | `06_scalability` | Scalability | Service autoscaling, a load test (k6 or Locust) | Watch the task count rise under load and fall after |
 | `07_delivery` | Delivery | GitHub Actions deploying through OIDC, with no stored AWS keys | Push a commit and it goes live |

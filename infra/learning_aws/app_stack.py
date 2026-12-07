@@ -22,8 +22,11 @@ Stage 06: autoscaling between 2 and 6 tasks on CPU and on requests per task,
           a fresh connection per request).
 Stage 07: deployments roll back automatically when the app's error alarms
           fire. (The pipeline's AWS side is in delivery_stack.py.)
+Stage 08: seven days of point-in-time recovery (`-c backup_days=N`), and
+          `-c protect_data=true` for what a real database needs: deletion
+          protection, a final snapshot, backups kept after deletion.
 
-Each stage edits this file; `git diff stage-06 stage-07 -- infra/` shows
+Each stage edits this file; `git diff stage-07 stage-08 -- infra/` shows
 exactly what a stage added.
 """
 
@@ -65,6 +68,11 @@ class AppStack(Stack):
         # Stage 06: database connections each task keeps open (0 = no pool).
         pool_size_value = self.node.try_get_context("pool_size")
         pool_size = 5 if pool_size_value is None else int(pool_size_value)
+        # Stage 08: how far back point-in-time recovery reaches (1-35 days),
+        # and whether the database is protected against deletion.
+        backup_days_value = self.node.try_get_context("backup_days")
+        backup_days = 7 if backup_days_value is None else int(backup_days_value)
+        protect_data = self._flag("protect_data")
         domain_name = self.node.try_get_context("domain_name")
         domain_zone = self._hosted_zone() if domain_name else None
 
@@ -149,14 +157,26 @@ class AppStack(Stack):
             # name at the standby, usually within a minute or two. The app
             # needs no change, because it connects by name, not by IP.
             multi_az=multi_az,
-            backup_retention=Duration.days(1),
-            # Learning-stack choices: `cdk destroy` really deletes the database
-            # and its automated backups. The default (SNAPSHOT) would keep a
-            # final snapshot that bills storage until you delete it by hand.
-            # Stage 08 is about keeping data safe on purpose.
-            removal_policy=RemovalPolicy.DESTROY,
-            delete_automated_backups=True,
-            deletion_protection=False,
+            # Automated backups (stage 08): a daily snapshot plus the database's
+            # transaction log, copied every few minutes. Together they allow a
+            # restore to any second within the retention period, up to the
+            # "latest restorable time", usually about five minutes ago.
+            # Backup storage up to the size of the database is included in
+            # its price; beyond that, and for longer retention, it is billed.
+            backup_retention=Duration.days(backup_days),
+            # Snapshots carry the stack's tags, so they show up in cost reports
+            # (stage 09) and can be found by project.
+            copy_tags_to_snapshot=True,
+            # What happens when the database leaves the stack (`cdk destroy`, or
+            # removing it from the code):
+            # - default (learning): delete it, with its automated backups, so
+            #   nothing keeps billing after an experiment;
+            # - protect_data: refuse to delete it at all (deletion protection),
+            #   and if that is switched off first, keep a final snapshot and
+            #   the automated backups. This is what a real database needs.
+            removal_policy=RemovalPolicy.SNAPSHOT if protect_data else RemovalPolicy.DESTROY,
+            delete_automated_backups=not protect_data,
+            deletion_protection=protect_data,
         )
 
         # --- Service -----------------------------------------------------------

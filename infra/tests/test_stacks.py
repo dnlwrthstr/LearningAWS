@@ -172,6 +172,36 @@ def test_deployments_roll_back_on_error_alarms(default):
     )
 
 
+# --- Stage 08: recovery --------------------------------------------------------------------
+
+
+def test_point_in_time_recovery_covers_a_week(default):
+    default.has_resource_properties(
+        "AWS::RDS::DBInstance", {"BackupRetentionPeriod": 7, "CopyTagsToSnapshot": True}
+    )
+
+
+def test_learning_default_deletes_the_database_with_the_stack(default):
+    default.has_resource(
+        "AWS::RDS::DBInstance",
+        {"DeletionPolicy": "Delete", "Properties": Match.object_like({"DeletionProtection": False})},
+    )
+
+
+def test_protect_data_keeps_the_database_and_its_backups():
+    protected = synthesize(protect_data="true")
+    protected.has_resource(
+        "AWS::RDS::DBInstance",
+        {
+            "DeletionPolicy": "Snapshot",
+            "UpdateReplacePolicy": "Snapshot",
+            "Properties": Match.object_like(
+                {"DeletionProtection": True, "DeleteAutomatedBackups": False}
+            ),
+        },
+    )
+
+
 @pytest.fixture(scope="module")
 def delivery():
     app = cdk.App()

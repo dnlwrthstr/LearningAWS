@@ -103,6 +103,11 @@ class MemoryStore:
     def all(self):
         return list(self.notes)
 
+    def delete_all(self):
+        deleted = len(self.notes)
+        self.notes.clear()
+        return deleted
+
 
 class PostgresStore:
     """Notes in a Postgres table.
@@ -169,6 +174,10 @@ class PostgresStore:
         with self._connection() as conn:
             rows = conn.execute("SELECT id, text FROM notes ORDER BY id").fetchall()
         return [{"id": note_id, "text": text} for note_id, text in rows]
+
+    def delete_all(self):
+        with self._connection() as conn:
+            return conn.execute("DELETE FROM notes").rowcount
 
 
 def make_store():
@@ -279,3 +288,11 @@ if os.environ.get("CHAOS_ENDPOINTS") == "true":
         log.warning("crashing on request", extra={"fields": {"exit_in_seconds": 0.2}})
         threading.Timer(0.2, os._exit, args=[1]).start()
         return {"crashing": HOSTNAME}
+
+    # Stage 08: the accident to recover from. Behind the same switch, because
+    # an endpoint that deletes every note must never be reachable by default.
+    @app.delete("/notes")
+    def delete_all_notes():
+        deleted = store.delete_all()
+        log.warning("deleted all notes on request", extra={"fields": {"deleted": deleted}})
+        return {"deleted": deleted, "served_by": HOSTNAME}

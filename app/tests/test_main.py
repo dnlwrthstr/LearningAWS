@@ -67,6 +67,20 @@ def test_crash_endpoint_is_absent_by_default(client):
     assert client.post("/crash").status_code == 404
 
 
+def test_deleting_all_notes_is_impossible_by_default(client):
+    client.post("/notes", json={"text": "keep me"})
+    assert client.delete("/notes").status_code == 405  # the path exists, the method does not
+    assert len(client.get("/notes").json()["notes"]) == 1
+
+
+def test_memory_store_delete_all():
+    store = main.MemoryStore()
+    store.add("a")
+    store.add("b")
+    assert store.delete_all() == 2
+    assert store.all() == []
+
+
 def test_log_records_are_single_json_objects():
     formatter = main.JsonFormatter()
     try:

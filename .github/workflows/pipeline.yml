@@ -159,7 +159,7 @@ jobs:
       # The image is ARM64 (stage 01) and this runner is x86: QEMU lets Docker
       # build for the other architecture (slower). An ARM runner, where your
       # plan offers one, builds natively: runs-on: ubuntu-24.04-arm.
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
         with:
           platforms: arm64
 

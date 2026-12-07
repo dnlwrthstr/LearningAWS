@@ -121,7 +121,12 @@ jobs:
   deploy:
     name: Deploy to production
     needs: test
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # Skipped until the role variable is set (stage 07's setup), so pushing the
+    # repository before the AWS side exists runs the tests and nothing else.
+    if: >-
+      github.event_name != 'pull_request'
+      && github.ref == 'refs/heads/main'
+      && vars.AWS_DEPLOY_ROLE_ARN != ''
     runs-on: ubuntu-latest
     # The deploy role trusts only jobs in this environment. Its settings (which
     # branches may deploy, required reviewers) are checked before the job starts.

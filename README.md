@@ -20,7 +20,7 @@ browser ──▶ DNS (Route 53) ──▶ load balancer (ALB) ──▶ app tas
 | [`00_setup`](./stages/00_setup/) | Safety | Account access through IAM Identity Center, a budget alarm, CDK bootstrap | `aws sts get-caller-identity` shows your SSO role, not root |
 | [`01_deploy`](./stages/01_deploy/) | Deploy | ECR, ECS on Fargate, load balancer, VPC | `curl` the public URL; watch two tasks answer in turn |
 | [`02_persistence`](./stages/02_persistence/) | Persistence | RDS Postgres in isolated subnets, Secrets Manager, security group rules, ECS Exec | Replace every task and the notes survive; the database is unreachable from outside |
-| `03_security` | Security | HTTPS (ACM certificate), private subnets, least-privilege IAM | Try to reach the database from outside and fail |
+| [`03_security`](./stages/03_security/) | Security | Database certificate verification, read-only container, ECS Exec off by default, a policy-by-policy IAM review; opt-in HTTPS on your domain and private task subnets | A database that cannot prove its identity is refused; the deploy rolls back |
 | `04_observability` | Observability | Structured logs, metrics, a CloudWatch alarm | Make the app fail and receive the alert |
 | `05_availability` | Availability | Tasks spread over two Availability Zones | Kill a task under traffic and see no failed requests |
 | `06_scalability` | Scalability | Service autoscaling, a load test (k6 or Locust) | Watch the task count rise under load and fall after |

@@ -25,14 +25,19 @@ Stage 07: deployments roll back automatically when the app's error alarms
 Stage 08: seven days of point-in-time recovery (`-c backup_days=N`), and
           `-c protect_data=true` for what a real database needs: deletion
           protection, a final snapshot, backups kept after deletion.
+Stage 09: a `component` tag on every part (network, app, database,
+          observability), tags carried onto the running tasks, and an opt-in
+          monthly budget for the project (`-c budget=N`, in USD, emailed to
+          the alarm address).
 
-Each stage edits this file; `git diff stage-07 stage-08 -- infra/` shows
+Each stage edits this file; `git diff stage-08 stage-09 -- infra/` shows
 exactly what a stage added.
 """
 
 from pathlib import Path
 
-from aws_cdk import Aws, CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import Aws, CfnOutput, Duration, RemovalPolicy, Stack, Tags
+from aws_cdk import aws_budgets as budgets
 from aws_cdk import aws_cloudwatch as cloudwatch
 from aws_cdk import aws_cloudwatch_actions as cloudwatch_actions
 from aws_cdk import aws_ec2 as ec2
@@ -237,6 +242,11 @@ class AppStack(Stack):
             max_healthy_percent=200,
             # Time a new task gets to start before failed health checks count.
             health_check_grace_period=Duration.seconds(30),
+            # Stage 09: Fargate bills per *task*, so the tags have to reach the
+            # tasks to show up in cost reports. ECS copies the service's tags
+            # onto every task it starts, and adds its own (cluster, service).
+            propagate_tags=ecs.PropagatedTagSource.SERVICE,
+            enable_ecs_managed_tags=True,
             # ECS Exec opens a shell in a running task. Anyone allowed to call
             # ecs:ExecuteCommand can then read the task's environment, including
             # the database password, so it is off unless asked for (stage 03).
@@ -356,7 +366,67 @@ class AppStack(Stack):
             scale_in_cooldown=Duration.minutes(5),
         )
 
-        self._observability(service, database, log_group)
+        observability = self._observability(service, database, log_group)
+        self._cost(
+            components={
+                "network": [vpc],
+                "app": [cluster, service],
+                "database": [database],
+                "observability": [log_group, *observability],
+            }
+        )
+
+    def _cost(self, components):
+        """Stage 09: make the bill readable, and get warned before it surprises you.
+
+        - Every resource gets a `component` tag (app.py already tags them all
+          with `project`). After you activate both as cost allocation tags in
+          the Billing console, Cost Explorer can split the bill by them.
+        - With `-c budget=N` and `-c alarm_email=...`, a monthly budget on the
+          project's tagged costs emails you at 80% of actual and 100% of
+          forecast spend. It sees nothing until the `project` tag is activated;
+          the account-wide budget from stage 00 stays the safety net.
+        """
+        for component, constructs in components.items():
+            for construct in constructs:
+                Tags.of(construct).add("component", component)
+
+        budget = self.node.try_get_context("budget")
+        alarm_email = self.node.try_get_context("alarm_email")
+        if budget is None:
+            return
+        if not alarm_email:
+            raise ValueError("budget needs alarm_email too: -c budget=20 -c alarm_email=you@example.com")
+
+        def notify(notification_type, percent):
+            return budgets.CfnBudget.NotificationWithSubscribersProperty(
+                notification=budgets.CfnBudget.NotificationProperty(
+                    notification_type=notification_type,
+                    comparison_operator="GREATER_THAN",
+                    threshold=percent,
+                    threshold_type="PERCENTAGE",
+                ),
+                subscribers=[
+                    budgets.CfnBudget.SubscriberProperty(subscription_type="EMAIL", address=alarm_email)
+                ],
+            )
+
+        budgets.CfnBudget(
+            self,
+            "MonthlyBudget",
+            budget=budgets.CfnBudget.BudgetDataProperty(
+                budget_name=f"{Stack.of(self).stack_name}-monthly",
+                budget_type="COST",
+                time_unit="MONTHLY",
+                budget_limit=budgets.CfnBudget.SpendProperty(amount=float(budget), unit="USD"),
+                # Only costs tagged project=LearningAWS ("user:" marks a tag you defined).
+                cost_filters={"TagKeyValue": ["user:project$LearningAWS"]},
+            ),
+            notifications_with_subscribers=[
+                notify("ACTUAL", 80),
+                notify("FORECASTED", 100),
+            ],
+        )
 
     def _observability(self, service, database, log_group):
         """Stage 04: see what the running system does, and hear when it breaks.
@@ -576,6 +646,9 @@ class AppStack(Stack):
         )
         CfnOutput(self, "LogGroupName", value=log_group.log_group_name)
         CfnOutput(self, "AlarmTopicArn", value=topic.topic_arn)
+
+        # For the component tags of stage 09 (dashboards cannot be tagged).
+        return [topic, *alarms]
 
     def _flag(self, name):
         """A boolean context value: `-c name=true` turns it on."""

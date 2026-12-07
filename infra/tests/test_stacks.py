@@ -202,6 +202,52 @@ def test_protect_data_keeps_the_database_and_its_backups():
     )
 
 
+# --- Stage 09: cost ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "resource_type, component",
+    [
+        ("AWS::EC2::VPC", "network"),
+        ("AWS::ECS::Service", "app"),
+        ("AWS::ElasticLoadBalancingV2::LoadBalancer", "app"),
+        ("AWS::RDS::DBInstance", "database"),
+        ("AWS::CloudWatch::Alarm", "observability"),
+    ],
+)
+def test_billed_resources_carry_a_component_tag(default, resource_type, component):
+    for resource in default.find_resources(resource_type).values():
+        tags = {tag["Key"]: tag["Value"] for tag in resource["Properties"]["Tags"]}
+        assert tags.get("component") == component
+
+
+def test_tasks_inherit_the_service_tags(default):
+    default.has_resource_properties(
+        "AWS::ECS::Service", {"PropagateTags": "SERVICE", "EnableECSManagedTags": True}
+    )
+
+
+def test_budget_only_on_request_and_scoped_to_the_project(default):
+    default.resource_count_is("AWS::Budgets::Budget", 0)
+    with_budget = synthesize(budget="20", alarm_email="someone@example.com")
+    with_budget.has_resource_properties(
+        "AWS::Budgets::Budget",
+        {
+            "Budget": Match.object_like(
+                {
+                    "BudgetLimit": {"Amount": 20, "Unit": "USD"},
+                    "CostFilters": {"TagKeyValue": ["user:project$LearningAWS"]},
+                }
+            )
+        },
+    )
+
+
+def test_budget_without_email_is_refused():
+    with pytest.raises(Exception, match="alarm_email"):
+        synthesize(budget="20")
+
+
 @pytest.fixture(scope="module")
 def delivery():
     app = cdk.App()

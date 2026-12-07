@@ -1,0 +1,49 @@
+{
+  "region": "fill in, e.g. eu-central-1",
+  "currency": "USD",
+  "prices": {
+    "fargate_vcpu_hour": null,
+    "fargate_gb_hour": null,
+    "alb_hour": null,
+    "alb_lcu_hour": null,
+    "nat_hour": null,
+    "nat_gb": null,
+    "public_ipv4_hour": null,
+    "rds_instance_hour": null,
+    "rds_storage_gb_month": null,
+    "secret_month": null,
+    "alarm_month": null,
+    "dashboard_month": null,
+    "custom_metric_month": null,
+    "logs_ingest_gb": null,
+    "logs_store_gb_month": null,
+    "ecr_gb_month": null,
+    "hosted_zone_month": null
+  },
+  "usage": {
+    "hours_per_month": 730,
+    "alb_lcu": 1,
+    "nat_gb_per_month": 5,
+    "log_gb_per_month": 1,
+    "image_gb": 0.5
+  },
+  "_where_to_find": {
+    "fargate_vcpu_hour": "AWS Fargate pricing: Linux/ARM, per vCPU per hour",
+    "fargate_gb_hour": "AWS Fargate pricing: Linux/ARM, per GB of memory per hour",
+    "alb_hour": "Elastic Load Balancing pricing: Application Load Balancer, per hour",
+    "alb_lcu_hour": "Elastic Load Balancing pricing: Application Load Balancer, per LCU-hour",
+    "nat_hour": "Amazon VPC pricing: NAT gateway, per hour",
+    "nat_gb": "Amazon VPC pricing: NAT gateway, per GB processed",
+    "public_ipv4_hour": "Amazon VPC pricing: public IPv4 address, per in-use address per hour",
+    "rds_instance_hour": "Amazon RDS for PostgreSQL pricing: on-demand, Single-AZ, db.t4g.micro, per hour",
+    "rds_storage_gb_month": "Amazon RDS for PostgreSQL pricing: General Purpose (gp2) storage, per GB-month, Single-AZ",
+    "secret_month": "AWS Secrets Manager pricing: per secret per month",
+    "alarm_month": "Amazon CloudWatch pricing: standard resolution alarm metric, per month",
+    "dashboard_month": "Amazon CloudWatch pricing: per dashboard per month",
+    "custom_metric_month": "Amazon CloudWatch pricing: custom metric, per metric per month (first tier)",
+    "logs_ingest_gb": "Amazon CloudWatch pricing: logs, data ingestion (standard), per GB",
+    "logs_store_gb_month": "Amazon CloudWatch pricing: logs, storage (archival), per GB-month",
+    "ecr_gb_month": "Amazon ECR pricing: storage, per GB-month",
+    "hosted_zone_month": "Amazon Route 53 pricing: per hosted zone per month"
+  }
+}

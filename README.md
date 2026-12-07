@@ -26,9 +26,9 @@ browser ──▶ DNS (Route 53) ──▶ load balancer (ALB) ──▶ app tas
 | [`06_scalability`](./stages/06_scalability/) | Scalability | Autoscaling (2–6 tasks) on CPU and requests per task, a database connection pool, a load generator | Find one task's capacity; watch the task count rise under load and fall after; stay within the connection budget |
 | [`07_delivery`](./stages/07_delivery/) | Delivery | GitHub Actions pipeline (test, `cdk diff` on pull requests, deploy on merge) through OIDC with no stored keys; app and infrastructure tests; rollback on error alarms | Merge a change and it goes live; a broken version that passes every test is rolled back |
 | [`08_recovery`](./stages/08_recovery/) | Recovery | Seven days of point-in-time recovery, opt-in deletion protection with final snapshots, a restore drill tool | Delete every note, restore to just before, time the restore and count what was lost |
-| `09_cost` | Cost | Tags, budgets, the NAT gateway question | Explain your bill line by line |
+| [`09_cost`](./stages/09_cost/) | Cost | Component tags carried onto tasks, an optional project budget, a cost model built from the template and your region's prices | Price the stack before deploying; read the real bill by component; find what still bills after `cdk destroy` |
 
-Stages without a link are not written yet. The infrastructure is a single CDK stack that grows from stage to stage; each finished stage is marked with a git tag (`stage-01`, `stage-02`, ...), so `git diff stage-01 stage-02 -- infra/` shows exactly what a stage added.
+The infrastructure is a single CDK stack that grows from stage to stage; each finished stage is marked with a git tag (`stage-01`, `stage-02`, ...), so `git diff stage-01 stage-02 -- infra/` shows exactly what a stage added.
 
 ## Layout
 
@@ -41,6 +41,7 @@ stages/     one guide per stage: concepts, the change, the experiment, cleanup
 tools/      probe.py: steady traffic and a report of what users would have seen (stage 05 on)
             load.py: a load generator with stages of increasing clients (stage 06)
             restore_drill.py: point-in-time restore, verified from inside the VPC (stage 08)
+            cost_model.py: monthly estimate from the template and your prices (stage 09)
 ```
 
 ## Running it

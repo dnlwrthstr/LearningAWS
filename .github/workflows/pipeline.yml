@@ -95,7 +95,7 @@ jobs:
           npm install -g aws-cdk
 
       - name: Get read-only AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_DIFF_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
@@ -164,7 +164,7 @@ jobs:
           platforms: arm64
 
       - name: Get AWS credentials for deploying
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}

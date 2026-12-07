@@ -23,7 +23,7 @@ browser ──▶ DNS (Route 53) ──▶ load balancer (ALB) ──▶ app tas
 | [`03_security`](./stages/03_security/) | Security | Database certificate verification, read-only container, ECS Exec off by default, a policy-by-policy IAM review; opt-in HTTPS on your domain and private task subnets | A database that cannot prove its identity is refused; the deploy rolls back |
 | [`04_observability`](./stages/04_observability/) | Observability | JSON logs with trace ids, a dashboard, six alarms emailing through SNS, a metric counted from logs, saved Logs Insights queries | Make the app fail and receive the alert; find one request by its trace id |
 | [`05_availability`](./stages/05_availability/) | Availability | Rolling deploys at full capacity, faster health checks, graceful shutdown, AZ rebalancing, an availability probe; opt-in Multi-AZ database and a `/crash` endpoint | A deploy with zero failed requests; a graceful stop versus a crash; a database failover, measured |
-| `06_scalability` | Scalability | Service autoscaling, a load test (k6 or Locust) | Watch the task count rise under load and fall after |
+| [`06_scalability`](./stages/06_scalability/) | Scalability | Autoscaling (2–6 tasks) on CPU and requests per task, a database connection pool, a load generator | Find one task's capacity; watch the task count rise under load and fall after; stay within the connection budget |
 | `07_delivery` | Delivery | GitHub Actions deploying through OIDC, with no stored AWS keys | Push a commit and it goes live |
 | `08_recovery` | Recovery | RDS snapshots and a restore drill | Delete data, restore it, time the restore |
 | `09_cost` | Cost | Tags, budgets, the NAT gateway question | Explain your bill line by line |
@@ -37,6 +37,7 @@ app/        the toy notes API (FastAPI), its Dockerfile, and docker-compose for 
 infra/      the CDK app: app.py (entry point) and learning_aws/app_stack.py (the stack)
 stages/     one guide per stage: concepts, the change, the experiment, cleanup
 tools/      probe.py: steady traffic and a report of what users would have seen (stage 05 on)
+            load.py: a load generator with stages of increasing clients (stage 06)
 ```
 
 ## Running it

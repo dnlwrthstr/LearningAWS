@@ -22,7 +22,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Query, Request
@@ -92,6 +92,9 @@ class MemoryStore:
     def setup(self):
         pass
 
+    def close(self):
+        pass
+
     def add(self, text):
         note = {"id": len(self.notes) + 1, "text": text}
         self.notes.append(note)
@@ -102,38 +105,75 @@ class MemoryStore:
 
 
 class PostgresStore:
-    """Notes in a Postgres table. One connection per request keeps it simple;
-    connection pooling is a later lesson."""
+    """Notes in a Postgres table.
+
+    With pool_size > 0 (the default, stage 06), connections come from a pool:
+    opened once and reused, so a request does not pay for a new TCP connection,
+    a TLS handshake with certificate verification, and a login every time. The
+    pool also caps how many connections this copy of the app can hold, which
+    matters once autoscaling multiplies the copies. pool_size 0 opens a fresh
+    connection per request, as stages 02 to 05 did, for comparison.
+    """
 
     name = "postgres"
 
-    def _connect(self):
-        import psycopg  # imported here so the memory store needs no database driver
-
-        return psycopg.connect(connect_timeout=5)
+    def __init__(self, pool_size):
+        self.pool_size = pool_size
+        self.pool = None
 
     def setup(self):
-        with self._connect() as conn:
+        if self.pool_size > 0:
+            from psycopg_pool import ConnectionPool
+
+            self.pool = ConnectionPool(
+                conninfo="",  # everything comes from the PG* environment variables
+                min_size=1,
+                max_size=self.pool_size,
+                kwargs={"connect_timeout": 5},
+                # Test each connection before handing it out: after a database
+                # failover (stage 05) the pool's old connections are dead.
+                check=ConnectionPool.check_connection,
+                timeout=10,  # how long a request waits for a free connection
+                open=True,
+            )
+            self.pool.wait(timeout=30)  # fail at startup if the database is unreachable
+        with self._connection() as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS notes (id SERIAL PRIMARY KEY, text TEXT NOT NULL)"
             )
 
+    def close(self):
+        if self.pool is not None:
+            self.pool.close()
+
+    @contextmanager
+    def _connection(self):
+        """A connection for one unit of work; commits on success."""
+        if self.pool is not None:
+            with self.pool.connection() as conn:
+                yield conn
+        else:
+            import psycopg  # imported here so the memory store needs no database driver
+
+            with psycopg.connect(connect_timeout=5) as conn:
+                yield conn
+
     def add(self, text):
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 "INSERT INTO notes (text) VALUES (%s) RETURNING id, text", (text,)
             ).fetchone()
         return {"id": row[0], "text": row[1]}
 
     def all(self):
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute("SELECT id, text FROM notes ORDER BY id").fetchall()
         return [{"id": note_id, "text": text} for note_id, text in rows]
 
 
 def make_store():
     if os.environ.get("PGHOST"):
-        return PostgresStore()
+        return PostgresStore(pool_size=int(os.environ.get("DB_POOL_SIZE", "5")))
     return MemoryStore()
 
 
@@ -142,9 +182,13 @@ store = make_store()
 
 @asynccontextmanager
 async def lifespan(app):
-    log.info("starting", extra={"fields": {"storage": store.name}})
+    log.info(
+        "starting",
+        extra={"fields": {"storage": store.name, "pool_size": getattr(store, "pool_size", None)}},
+    )
     store.setup()
     yield
+    store.close()
 
 
 app = FastAPI(title="LearningAWS notes", lifespan=lifespan)

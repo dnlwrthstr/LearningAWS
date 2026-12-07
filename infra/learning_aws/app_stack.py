@@ -17,8 +17,11 @@ Stage 05: deployments that never drop below full capacity, faster health
           checks, tasks rebalanced across Availability Zones, and an opt-in
           standby database in a second zone (`-c multi_az=true`), and an
           opt-in /crash endpoint for experiments (`-c chaos=true`).
+Stage 06: autoscaling between 2 and 6 tasks on CPU and on requests per task,
+          and a database connection pool per task (`-c pool_size=N`, 0 for
+          a fresh connection per request).
 
-Each stage edits this file; `git diff stage-04 stage-05 -- infra/` shows
+Each stage edits this file; `git diff stage-05 stage-06 -- infra/` shows
 exactly what a stage added.
 """
 
@@ -57,6 +60,9 @@ class AppStack(Stack):
         private_tasks = self._flag("private_tasks")
         multi_az = self._flag("multi_az")  # stage 05
         chaos = self._flag("chaos")  # stage 05: the app's /crash endpoint
+        # Stage 06: database connections each task keeps open (0 = no pool).
+        pool_size_value = self.node.try_get_context("pool_size")
+        pool_size = 5 if pool_size_value is None else int(pool_size_value)
         domain_name = self.node.try_get_context("domain_name")
         domain_zone = self._hosted_zone() if domain_name else None
 
@@ -180,7 +186,11 @@ class AppStack(Stack):
             self,
             "Api",
             cluster=cluster,
-            desired_count=2,
+            # No desired_count (stage 06): autoscaling owns the number of tasks.
+            # A fixed count in the template would reset a scaled-out service
+            # to that number on every deploy. Left out, the template has no
+            # DesiredCount: ECS starts the new service with one task, and
+            # autoscaling raises it to its minimum of 2 within a few minutes.
             cpu=256,  # 0.25 vCPU, the smallest Fargate size
             memory_limit_mib=512,
             # Graviton (ARM64): cheaper per hour, and it matches the image an
@@ -225,6 +235,8 @@ class AppStack(Stack):
                     "PGSSLROOTCERT": RDS_CA_BUNDLE,
                     # Stage 05: POST /crash kills a task, for experiments only.
                     "CHAOS_ENDPOINTS": "true" if chaos else "false",
+                    # Stage 06: at most this many database connections per task.
+                    "DB_POOL_SIZE": str(pool_size),
                 },
                 # ECS reads these fields of the secret when a task starts and
                 # passes them in as environment variables. The task definition
@@ -291,6 +303,35 @@ class AppStack(Stack):
         # another escape hatch (stage 03) sets it on the CloudFormation resource.
         service.service.node.default_child.add_property_override(
             "AvailabilityZoneRebalancing", "ENABLED"
+        )
+
+        # --- Autoscaling (stage 06) ----------------------------------------------
+        # Application Auto Scaling adjusts the service's desired count between
+        # these bounds. The maximum is a cost ceiling as much as a capacity one,
+        # and it bounds database connections: 6 tasks × pool_size.
+        scaling = service.service.auto_scale_task_count(min_capacity=2, max_capacity=6)
+        # Target tracking: "keep this metric near the target". AWS creates two
+        # CloudWatch alarms per policy (too high: add tasks; too low: remove
+        # tasks) and sizes each step from how far the metric is off.
+        # Two policies: a service scales out when *either* wants more tasks and
+        # scales in only when *both* agree it can do with fewer.
+        scaling.scale_on_cpu_utilization(
+            "CpuScaling",
+            target_utilization_percent=50,
+            scale_out_cooldown=Duration.minutes(1),
+            # Remove capacity cautiously: scaling in too early under bursty
+            # traffic means scaling out again minutes later.
+            scale_in_cooldown=Duration.minutes(5),
+        )
+        # CPU misses load that waits instead of computing (slow downstream
+        # calls, /slow): the tasks are busy but the CPU is idle. Requests per
+        # task catch that.
+        scaling.scale_on_request_count(
+            "RequestScaling",
+            requests_per_target=600,  # per task per minute, i.e. 10 per second
+            target_group=service.target_group,
+            scale_out_cooldown=Duration.minutes(1),
+            scale_in_cooldown=Duration.minutes(5),
         )
 
         self._observability(service, database, log_group)
@@ -439,8 +480,10 @@ class AppStack(Stack):
         )
         dashboard.add_widgets(
             cloudwatch.GraphWidget(
-                title="Tasks: healthy and unhealthy",
+                title="Tasks: healthy and unhealthy; requests per task (right)",
                 left=[healthy, unhealthy],
+                # Stage 06: what the request-count scaling policy tracks.
+                right=[target_group.metrics.request_count_per_target(period=one_minute)],
                 width=8,
             ),
             cloudwatch.GraphWidget(

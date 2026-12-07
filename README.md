@@ -1,0 +1,61 @@
+# Learning AWS
+
+A hands-on path through the AWS infrastructure needed to deploy a containerized web backend with a Postgres database. One small toy app (a notes API) is deployed with **AWS CDK in Python** and then improved stage by stage. Each stage adds one non-functional property, explains it in layers (intuition, concepts, the code that adds it), and ends with an **experiment that proves the property holds**, usually by breaking something on purpose.
+
+It is a sibling of `../LearningLinearAlgebra`, `../LearningCalculus`, `../LearningProbability` and `../LearningNeuralNetworks`, but it teaches through infrastructure code and experiments rather than notebooks.
+
+## The mental model
+
+Follow one request from a browser to the code and back. Every stage adds or hardens one hop:
+
+```
+browser ──▶ DNS (Route 53) ──▶ load balancer (ALB) ──▶ app tasks (ECS on Fargate) ──▶ Postgres (RDS)
+                                  └──────────────── inside your VPC ────────────────────────┘
+```
+
+## Stages
+
+| Stage | Property | What gets added | Experiment that proves it |
+|---|---|---|---|
+| [`00_setup`](./stages/00_setup/) | Safety | Account access through IAM Identity Center, a budget alarm, CDK bootstrap | `aws sts get-caller-identity` shows your SSO role, not root |
+| [`01_deploy`](./stages/01_deploy/) | Deploy | ECR, ECS on Fargate, load balancer, VPC | `curl` the public URL; watch two tasks answer in turn |
+| `02_persistence` | Persistence | RDS Postgres, Secrets Manager, security group rules | Redeploy the app and the notes survive |
+| `03_security` | Security | HTTPS (ACM certificate), private subnets, least-privilege IAM | Try to reach the database from outside and fail |
+| `04_observability` | Observability | Structured logs, metrics, a CloudWatch alarm | Make the app fail and receive the alert |
+| `05_availability` | Availability | Tasks spread over two Availability Zones | Kill a task under traffic and see no failed requests |
+| `06_scalability` | Scalability | Service autoscaling, a load test (k6 or Locust) | Watch the task count rise under load and fall after |
+| `07_delivery` | Delivery | GitHub Actions deploying through OIDC, with no stored AWS keys | Push a commit and it goes live |
+| `08_recovery` | Recovery | RDS snapshots and a restore drill | Delete data, restore it, time the restore |
+| `09_cost` | Cost | Tags, budgets, the NAT gateway question | Explain your bill line by line |
+
+Stages without a link are not written yet. The infrastructure is a single CDK stack that grows from stage to stage; each finished stage is marked with a git tag (`stage-01`, `stage-02`, ...), so `git diff stage-01 stage-02 -- infra/` shows exactly what a stage added.
+
+## Layout
+
+```
+app/        the toy notes API (FastAPI), its Dockerfile, and docker-compose for local Postgres
+infra/      the CDK app: app.py (entry point) and learning_aws/app_stack.py (the stack)
+stages/     one guide per stage: concepts, the change, the experiment, cleanup
+```
+
+## Running it
+
+Do [stage 00](./stages/00_setup/) once first. Then:
+
+```bash
+cd infra
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cdk synth      # writes CloudFormation to cdk.out/, costs nothing
+cdk deploy     # creates real, billed resources
+cdk destroy    # removes them again
+```
+
+> **Cost.** A deployed stack bills by the hour whether or not anyone uses it: the load balancer and the Fargate tasks from stage 01, RDS from stage 02. Destroy the stack at the end of every session, and keep the budget alarm from stage 00. `cdk synth` and `cdk diff` are free.
+
+The app also runs locally without AWS:
+
+```bash
+cd app
+docker compose up --build     # app + Postgres on localhost:8000
+```

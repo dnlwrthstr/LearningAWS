@@ -1,0 +1,30 @@
+# Local stand-in for stage 02: the app plus Postgres on your laptop.
+#   docker compose up --build
+#   curl localhost:8000/notes
+# For the stage 01 behaviour (memory store), run only the app container
+# without the PG* variables:  docker build -t notes . && docker run -p 8000:8000 notes
+services:
+  app:
+    build: .
+    ports:
+      - "${APP_PORT:-8000}:8000"   # APP_PORT=8001 docker compose up, if 8000 is taken
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGUSER: notes
+      PGPASSWORD: notes-local-only
+      PGDATABASE: notes
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: notes
+      POSTGRES_PASSWORD: notes-local-only
+      POSTGRES_DB: notes
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notes"]
+      interval: 2s
+      retries: 15
